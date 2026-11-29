@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 345
 
     env:
-      RDP_USER: dev
+      RDP_USER: ${{ secrets.RDP_USER }}
       TS_HOSTNAME: ubuntu-dev
 
     steps:
@@ -88,13 +88,14 @@ jobs:
 
       - name: Conectar ao Tailscale
         env:
-          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTH_KEY }}
         run: |
           curl -fsSL https://tailscale.com/install.sh | sh
-          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="$TS_HOSTNAME" --accept-dns=false
+          [ -n "$TS_AUTHKEY" ] || { echo "ERRO: segredo TS_AUTH_KEY vazio ou não criado."; exit 1; }
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="$TS_HOSTNAME" --accept-dns=false --timeout=60s
           echo "=============================================="
           echo "Windows App > Adicionar PC > $(tailscale ip -4)"
-          echo "Usuário: $RDP_USER"
+          echo "Usuário: o valor do seu segredo RDP_USER"
           echo "=============================================="
 
       - name: Manter a sessão ativa
