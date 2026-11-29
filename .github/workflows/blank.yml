@@ -5,7 +5,6 @@ on:
 
 jobs:
   desktop:
-    # Em repositório público: 4 vCPU e 16 GB. Em GPU runner pago, troque pelo label do seu runner.
     runs-on: ubuntu-24.04
     timeout-minutes: 345
 
@@ -14,106 +13,246 @@ jobs:
       TS_HOSTNAME: ubuntu-dev
 
     steps:
-      - name: Instalar desktop leve (XFCE) e xrdp
+      - name: Instalar XFCE, XRDP e dependências
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            xfce4 xfce4-session xfconf xfce4-terminal thunar dbus-x11 xrdp xorgxrdp \
-            mesa-utils mesa-vulkan-drivers fonts-jetbrains-mono fonts-noto \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            xfce4 xfce4-session xfce4-panel xfdesktop4 xfwm4 \
+            xfconf xfce4-terminal thunar dbus-x11 xrdp xorgxrdp \
+            mesa-utils mesa-vulkan-drivers \
+            fonts-jetbrains-mono fonts-noto \
             firefox git build-essential curl wget gpg locales language-pack-pt
+
           sudo locale-gen pt_BR.UTF-8
+          sudo update-locale LANG=pt_BR.UTF-8
+
+          # Remove bloqueadores de tela que atrapalham sessões RDP.
           sudo apt-get purge -y xfce4-screensaver light-locker || true
 
       - name: Instalar VS Code
+        shell: bash
         run: |
-          wget -qO- https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | sudo tee /usr/share/keyrings/ms.gpg >/dev/null
-          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ms.gpg] https://packages.microsoft.com/repos/code stable main" | sudo tee /etc/apt/sources.list.d/vscode.list
+          set -euo pipefail
+          wget -qO- https://packages.microsoft.com/keys/microsoft.asc \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/ms.gpg >/dev/null
+
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ms.gpg] https://packages.microsoft.com/repos/code stable main" \
+            | sudo tee /etc/apt/sources.list.d/vscode.list >/dev/null
+
           sudo apt-get update
           sudo apt-get install -y code
 
-      - name: Criar usuário e configurar sessão rápida
+      - name: Criar usuário e configurar sessão XFCE
+        shell: bash
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          sudo useradd -m -s /bin/bash -G sudo "$RDP_USER"
-          echo "$RDP_USER:$RDP_PASSWORD" | sudo chpasswd
-          echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/$RDP_USER >/dev/null
+          set -euo pipefail
 
-          H=/home/$RDP_USER
-          # Sessão XFCE em português
-          printf 'export LANG=pt_BR.UTF-8\nexport LANGUAGE=pt_BR:pt\nexport XDG_CONFIG_DIRS=/etc/xdg\nexport XDG_CURRENT_DESKTOP=XFCE\nunset DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR\nexec dbus-launch --exit-with-session startxfce4\n' | sudo tee $H/.xsession >/dev/null
-          sudo chmod +x $H/.xsession
-          # Sem compositor: bem mais fluido sem GPU
-          sudo mkdir -p $H/.config/xfce4/xfconf/xfce-perchannel-xml
-          sudo tee $H/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml >/dev/null <<'XML'
+          if [[ -z "${RDP_USER:-}" || -z "${RDP_PASSWORD:-}" ]]; then
+            echo "::error::Crie os secrets RDP_USER e RDP_PASSWORD."
+            exit 1
+          fi
+
+          if ! id "$RDP_USER" >/dev/null 2>&1; then
+            sudo useradd -m -s /bin/bash -G sudo "$RDP_USER"
+          else
+            sudo usermod -aG sudo "$RDP_USER"
+          fi
+
+          echo "$RDP_USER:$RDP_PASSWORD" | sudo chpasswd
+          echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" \
+            | sudo tee "/etc/sudoers.d/$RDP_USER" >/dev/null
+          sudo chmod 440 "/etc/sudoers.d/$RDP_USER"
+          sudo visudo -cf "/etc/sudoers.d/$RDP_USER"
+
+          H="/home/$RDP_USER"
+          sudo install -d -o "$RDP_USER" -g "$RDP_USER" \
+            "$H/.config/xfce4/xfconf/xfce-perchannel-xml" \
+            "$H/.cache/sessions"
+
+          # Inicia o XFCE pelo mecanismo de sessão padrão do XRDP.
+          # Não cria um segundo D-Bus nem altera o startwm.sh do sistema.
+          sudo tee "$H/.xsession" >/dev/null <<'EOF'
+          #!/bin/sh
+          export LANG=pt_BR.UTF-8
+          export LANGUAGE=pt_BR:pt
+          export LC_ALL=pt_BR.UTF-8
+          export XDG_CURRENT_DESKTOP=XFCE
+          export XDG_SESSION_DESKTOP=xfce
+          export DESKTOP_SESSION=xfce
+
+          unset SESSION_MANAGER
+          unset DBUS_SESSION_BUS_ADDRESS
+
+          exec startxfce4
+          EOF
+
+          sudo chmod 755 "$H/.xsession"
+          sudo chown "$RDP_USER:$RDP_USER" "$H/.xsession"
+
+          # Evita restaurar uma sessão XFCE antiga/corrompida.
+          sudo find "$H/.cache/sessions" -maxdepth 1 -type f -delete
+
+          # Desativa o compositor para reduzir tela preta e consumo de CPU.
+          sudo tee "$H/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml" >/dev/null <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <channel name="xfwm4" version="1.0">
             <property name="general" type="empty">
               <property name="use_compositing" type="bool" value="false"/>
             </property>
           </channel>
-          XML
-          sudo chown -R $RDP_USER:$RDP_USER $H
+          EOF
 
-          # Evita pedido de senha de "color manager" na sessão remota
-          sudo tee /etc/polkit-1/rules.d/45-allow-colord.rules >/dev/null <<'RULE'
+          sudo chown -R "$RDP_USER:$RDP_USER" "$H/.config" "$H/.cache"
+
+          # Evita prompts do serviço de gerenciamento de cores na sessão remota.
+          sudo tee /etc/polkit-1/rules.d/45-allow-colord.rules >/dev/null <<'EOF'
           polkit.addRule(function(action, subject) {
-            if (action.id.indexOf("org.freedesktop.color-manager.") == 0) { return polkit.Result.YES; }
+            if (action.id.indexOf("org.freedesktop.color-manager.") === 0) {
+              return polkit.Result.YES;
+            }
           });
-          RULE
+          EOF
 
+          # Permite ao XRDP ler a chave TLS padrão do Ubuntu.
           sudo adduser xrdp ssl-cert
-          sudo systemctl enable --now xrdp
+
+          # Mantém o script oficial do XRDP; ele chama /etc/X11/Xsession,
+          # que por sua vez executa o ~/.xsession do usuário.
+          sudo systemctl enable xrdp xrdp-sesman
+          sudo systemctl restart xrdp-sesman
           sudo systemctl restart xrdp
 
-      - name: Disco de projetos (/mnt) e acesso ao GitHub
+          sleep 2
+          sudo systemctl --no-pager --full status xrdp
+          sudo systemctl --no-pager --full status xrdp-sesman
+
+      - name: Preparar disco de projetos e acesso ao GitHub
+        shell: bash
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
+          set -euo pipefail
           cd /
           df -h / /mnt
+
           sudo mkdir -p /mnt/projetos
           sudo chown "$RDP_USER:$RDP_USER" /mnt/projetos
-          sudo ln -s /mnt/projetos "/home/$RDP_USER/projetos"
-          # Git já logado para o usuário da sessão (git clone/push sem pedir senha)
-          echo "https://x-access-token:${GH_PAT}@github.com" | sudo -H -u "$RDP_USER" tee "/home/$RDP_USER/.git-credentials" >/dev/null
-          sudo chmod 600 "/home/$RDP_USER/.git-credentials"
-          sudo -H -u "$RDP_USER" git config --global credential.helper store
-          sudo -H -u "$RDP_USER" git config --global user.name "$GITHUB_ACTOR"
-          sudo -H -u "$RDP_USER" git config --global user.email "$GITHUB_ACTOR@users.noreply.github.com"
 
-      - name: Verificar GPU
+          if [[ ! -e "/home/$RDP_USER/projetos" ]]; then
+            sudo -u "$RDP_USER" ln -s /mnt/projetos "/home/$RDP_USER/projetos"
+          fi
+
+          if [[ -n "${GH_PAT:-}" ]]; then
+            printf 'https://x-access-token:%s@github.com\n' "$GH_PAT" \
+              | sudo -u "$RDP_USER" tee "/home/$RDP_USER/.git-credentials" >/dev/null
+            sudo chmod 600 "/home/$RDP_USER/.git-credentials"
+            sudo -H -u "$RDP_USER" git config --global credential.helper store
+          else
+            echo "::warning::GH_PAT não configurado; git push poderá solicitar autenticação."
+          fi
+
+          sudo -H -u "$RDP_USER" git config --global user.name "$GITHUB_ACTOR"
+          sudo -H -u "$RDP_USER" git config --global user.email \
+            "$GITHUB_ACTOR@users.noreply.github.com"
+
+      - name: Verificar renderização e componentes
+        shell: bash
         run: |
-          dpkg -L xfconf | grep -m1 xfconfd || echo "AVISO: xfconfd não encontrado"
-          command -v xfce4-session || echo "AVISO: xfce4-session não encontrado"
-          nvidia-smi || echo "Sem GPU NVIDIA neste runner (renderização por CPU/llvmpipe)."
+          set +e
+          echo "===== COMPONENTES XFCE ====="
+          command -v startxfce4
+          command -v xfce4-session
+          command -v xfce4-panel
+          command -v Xorg
+          command -v xrdp
+
+          echo "===== GPU / RENDERIZAÇÃO ====="
+          nvidia-smi || echo "Sem GPU NVIDIA; renderização por CPU é esperada."
           glxinfo -B 2>/dev/null | grep -E "renderer|OpenGL version" || true
 
+          echo "===== CERTIFICADO XRDP ====="
+          sudo -u xrdp test -r /etc/ssl/private/ssl-cert-snakeoil.key \
+            && echo "Chave TLS acessível pelo XRDP." \
+            || echo "Aviso: chave TLS padrão não acessível."
+
+          echo "===== CONFIGURAÇÃO DE SESSÃO ====="
+          sudo cat "/home/$RDP_USER/.xsession"
+          sudo tail -n 35 /etc/xrdp/startwm.sh
+
       - name: Conectar ao Tailscale
+        shell: bash
         env:
           TS_AUTHKEY: ${{ secrets.TS_AUTH_KEY }}
         run: |
+          set -euo pipefail
           curl -fsSL https://tailscale.com/install.sh | sh
-          [ -n "$TS_AUTHKEY" ] || { echo "ERRO: segredo TS_AUTH_KEY vazio ou não criado."; exit 1; }
-          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="$TS_HOSTNAME" --accept-dns=false --timeout=60s
+
+          if [[ -z "${TS_AUTHKEY:-}" ]]; then
+            echo "::error::O secret TS_AUTH_KEY está vazio ou não foi criado."
+            exit 1
+          fi
+
+          sudo tailscale up \
+            --authkey="$TS_AUTHKEY" \
+            --hostname="$TS_HOSTNAME" \
+            --accept-dns=false \
+            --timeout=60s
+
           echo "=============================================="
           echo "Windows App > Adicionar PC > $(tailscale ip -4)"
-          echo "Usuário: o valor do seu segredo RDP_USER"
+          echo "Usuário: valor do secret RDP_USER"
+          echo "Senha: valor do secret RDP_PASSWORD"
           echo "=============================================="
 
       - name: Manter a sessão ativa
+        shell: bash
         run: |
           END=$(( $(date +%s) + 5*3600 + 30*60 ))
-          while [ "$(date +%s)" -lt "$END" ]; do sleep 60; done
+          while [[ "$(date +%s)" -lt "$END" ]]; do
+            sleep 60
+          done
 
-      # Rede de segurança: o disco é apagado ao fim do job. Cada projeto em /mnt/projetos
-      # com alterações vira um commit na branch "autosave" do próprio repositório dele.
+      - name: Diagnóstico XRDP e XFCE
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          echo "===== SERVIÇOS ====="
+          sudo systemctl --no-pager --full status xrdp
+          sudo systemctl --no-pager --full status xrdp-sesman
+
+          echo "===== LOG XRDP ====="
+          sudo journalctl -u xrdp -n 100 --no-pager
+
+          echo "===== LOG XRDP-SESman ====="
+          sudo journalctl -u xrdp-sesman -n 120 --no-pager
+
+          echo "===== LOGS XORG ====="
+          sudo find /var/log -type f \( -iname "*xorg*" -o -iname "*xrdp*" \) \
+            -exec sh -c 'echo "===== $1 ====="; tail -n 80 "$1"' _ {} \;
+
+          echo "===== LOGS DA SESSÃO DO USUÁRIO ====="
+          sudo find "/home/$RDP_USER" -type f \
+            \( -name "*.log" -o -name ".xsession-errors" \) \
+            -exec sh -c 'echo "===== $1 ====="; tail -n 100 "$1"' _ {} \;
+
+          echo "===== PROCESSOS GRÁFICOS ====="
+          pgrep -a -f 'xfce|Xorg|xrdp' || true
+
+      # O disco do runner é temporário. Salva alterações em uma branch autosave.
       - name: Salvar projetos no GitHub antes de encerrar
         if: always()
+        shell: bash
         run: |
-          cd /
+          set +e
           for d in /mnt/projetos/*/; do
-            [ -d "$d/.git" ] || continue
+            [[ -d "$d/.git" ]] || continue
+
             sudo -H -u "$RDP_USER" bash -c '
               cd "$1" || exit 0
               git add -A
