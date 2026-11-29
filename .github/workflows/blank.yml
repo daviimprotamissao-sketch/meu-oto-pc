@@ -1,106 +1,117 @@
-name: Windows RDP + Tailscale (GitHub-hosted)
+name: Ubuntu Desktop (Tailscale + RDP)
 
 on:
   workflow_dispatch:
 
-concurrency:
-  group: windows-rdp
-  cancel-in-progress: false
-
 jobs:
-  rdp:
-    runs-on: windows-2022
-    timeout-minutes: 355   # limite do GitHub para runners hospedados: 360 min
-    defaults:
-      run:
-        shell: powershell
+  desktop:
+    # Em repositório público: 4 vCPU e 16 GB. Em GPU runner pago, troque pelo label do seu runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+
     env:
-      RDP_USER: ${{ secrets.RDP_USER }}
-      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+      RDP_USER: dev
+      TS_HOSTNAME: ubuntu-dev
 
     steps:
-      - name: 1. Core do RDP
+      - name: Instalar desktop leve (XFCE) e xrdp
         run: |
-          $ts = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
-          Set-ItemProperty $ts -Name fDenyTSConnections -Value 0
-          Set-ItemProperty "$ts\WinStations\RDP-Tcp" -Name UserAuthentication -Value 1
-          Set-Service TermService -StartupType Automatic
-          Start-Service TermService
-          # Libera a porta 3389 apenas para a rede do Tailscale
-          New-NetFirewallRule -DisplayName "RDP-Tailscale" -Direction Inbound -Protocol TCP `
-            -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            xfce4 xfce4-terminal thunar dbus-x11 xrdp xorgxrdp \
+            mesa-utils mesa-vulkan-drivers fonts-jetbrains-mono fonts-noto \
+            firefox git build-essential curl wget gpg locales language-pack-pt
+          sudo locale-gen pt_BR.UTF-8
+          sudo apt-get purge -y xfce4-screensaver light-locker || true
 
-      - name: 2. Instalar o Tailscale
+      - name: Instalar VS Code
         run: |
-          $msi = "$env:TEMP\tailscale.msi"
-          Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
-          Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
-          Set-Service Tailscale -StartupType Automatic
-          Start-Service Tailscale
+          wget -qO- https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | sudo tee /usr/share/keyrings/ms.gpg >/dev/null
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ms.gpg] https://packages.microsoft.com/repos/code stable main" | sudo tee /etc/apt/sources.list.d/vscode.list
+          sudo apt-get update
+          sudo apt-get install -y code
 
-      - name: 3. Conectar e estabilizar o Tailscale
+      - name: Criar usuário e configurar sessão rápida
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          $exe = "C:\Program Files\Tailscale\tailscale.exe"
-          & $exe up --authkey=$env:TS_AUTHKEY --unattended --hostname=gh-win-rdp
-          if ($LASTEXITCODE -ne 0) { throw "tailscale up falhou." }
-          $state = ""
-          for ($i = 0; $i -lt 30; $i++) {
-            $state = (& $exe status --json | ConvertFrom-Json).BackendState
-            if ($state -eq "Running") { break }
-            Start-Sleep -Seconds 2
-          }
-          if ($state -ne "Running") { throw "Tailscale não ficou Running (estado: $state)." }
-          $ip = & $exe ip -4 | Select-Object -First 1
-          if (-not $ip) { throw "Tailscale não obteve IP." }
-          "TS_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Encoding ascii -Append
-          Write-Host "Tailscale IP: $ip"
+          sudo useradd -m -s /bin/bash -G sudo "$RDP_USER"
+          echo "$RDP_USER:$RDP_PASSWORD" | sudo chpasswd
+          echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/$RDP_USER >/dev/null
 
-      - name: 4. Usuário do RDP (grupo Administradores)
-        run: |
-          $pw = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
-          if (-not (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name $env:RDP_USER -Password $pw -PasswordNeverExpires -AccountNeverExpires | Out-Null
-          } else {
-            Set-LocalUser -Name $env:RDP_USER -Password $pw
-          }
-          # SIDs funcionam em qualquer idioma do Windows
-          Add-LocalGroupMember -SID S-1-5-32-544 -Member $env:RDP_USER -ErrorAction SilentlyContinue  # Administradores
-          Add-LocalGroupMember -SID S-1-5-32-555 -Member $env:RDP_USER -ErrorAction SilentlyContinue  # Usuários da Área de Trabalho Remota
+          H=/home/$RDP_USER
+          # Sessão XFCE em português
+          printf 'export LANG=pt_BR.UTF-8\nexport LANGUAGE=pt_BR:pt\nexec startxfce4\n' | sudo tee $H/.xsession >/dev/null
+          # Sem compositor: bem mais fluido sem GPU
+          sudo mkdir -p $H/.config/xfce4/xfconf/xfce-perchannel-xml
+          sudo tee $H/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml >/dev/null <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfwm4" version="1.0">
+            <property name="general" type="empty">
+              <property name="use_compositing" type="bool" value="false"/>
+            </property>
+          </channel>
+          XML
+          sudo chown -R $RDP_USER:$RDP_USER $H
 
-      - name: 5. Chaves do Registro (GPU, apps fora da Store, VerboseStatus)
-        run: |
-          function Set-Reg($path, $name, $value, $type = "DWord") {
-            if (-not (Test-Path $path)) { New-Item $path -Force | Out-Null }
-            New-ItemProperty $path -Name $name -Value $value -PropertyType $type -Force | Out-Null
-          }
-          # Só têm efeito se o runner tiver GPU (runners padrão não têm)
-          $tsp = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
-          Set-Reg $tsp "bEnumerateHWBeforeSW" 1
-          Set-Reg $tsp "AVC444ModePreferred" 1
-          Set-Reg $tsp "AVCHardwareEncodePreferred" 1
-          # Permitir instalar apps/jogos de qualquer lugar (fora da Microsoft Store)
-          Set-Reg "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer" "AicEnabled" "Anywhere" "String"
-          # Mensagens detalhadas no boot/logon/desligamento
-          Set-Reg "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" "VerboseStatus" 1
+          # Evita pedido de senha de "color manager" na sessão remota
+          sudo tee /etc/polkit-1/rules.d/45-allow-colord.rules >/dev/null <<'RULE'
+          polkit.addRule(function(action, subject) {
+            if (action.id.indexOf("org.freedesktop.color-manager.") == 0) { return polkit.Result.YES; }
+          });
+          RULE
 
-      - name: 6. Verificar acessibilidade do RDP
-        run: |
-          $r = Test-NetConnection -ComputerName $env:TS_IP -Port 3389 -WarningAction SilentlyContinue
-          if (-not $r.TcpTestSucceeded) { throw "RDP inacessível em $($env:TS_IP):3389" }
-          Write-Host "RDP OK em $($env:TS_IP):3389"
+          sudo adduser xrdp ssl-cert
+          sudo systemctl enable --now xrdp
+          sudo systemctl restart xrdp
 
-      - name: 7. Conexão final
+      - name: Disco de projetos (/mnt) e acesso ao GitHub
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          Write-Host "============================================"
-          Write-Host " mstsc /v:$($env:TS_IP)"
-          Write-Host " Usuário: $env:RDP_USER"
-          Write-Host " Para encerrar antes: crie C:\stop.txt na VM"
-          Write-Host "============================================"
+          df -h / /mnt
+          sudo mkdir -p /mnt/projetos
+          sudo chown "$RDP_USER:$RDP_USER" /mnt/projetos
+          sudo ln -s /mnt/projetos "/home/$RDP_USER/projetos"
+          # Git já logado para o usuário da sessão (git clone/push sem pedir senha)
+          echo "https://x-access-token:${GH_PAT}@github.com" | sudo -H -u "$RDP_USER" tee "/home/$RDP_USER/.git-credentials" >/dev/null
+          sudo chmod 600 "/home/$RDP_USER/.git-credentials"
+          sudo -H -u "$RDP_USER" git config --global credential.helper store
+          sudo -H -u "$RDP_USER" git config --global user.name "$GITHUB_ACTOR"
+          sudo -H -u "$RDP_USER" git config --global user.email "$GITHUB_ACTOR@users.noreply.github.com"
 
-      - name: 8. Manter o job vivo (até o limite do GitHub)
+      - name: Verificar GPU
         run: |
-          $end = (Get-Date).AddMinutes(345)
-          while ((Get-Date) -lt $end -and -not (Test-Path "C:\stop.txt")) {
-            Start-Sleep -Seconds 30
-          }
+          nvidia-smi || echo "Sem GPU NVIDIA neste runner (renderização por CPU/llvmpipe)."
+          glxinfo -B 2>/dev/null | grep -E "renderer|OpenGL version" || true
+
+      - name: Conectar ao Tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="$TS_HOSTNAME" --accept-dns=false
+          echo "=============================================="
+          echo "Windows App > Adicionar PC > $(tailscale ip -4)"
+          echo "Usuário: $RDP_USER"
+          echo "=============================================="
+
+      - name: Manter a sessão ativa
+        run: |
+          END=$(( $(date +%s) + 5*3600 + 30*60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do sleep 60; done
+
+      # Rede de segurança: o disco é apagado ao fim do job. Cada projeto em /mnt/projetos
+      # com alterações vira um commit na branch "autosave" do próprio repositório dele.
+      - name: Salvar projetos no GitHub antes de encerrar
+        if: always()
+        run: |
+          for d in /mnt/projetos/*/; do
+            [ -d "$d/.git" ] || continue
+            sudo -H -u "$RDP_USER" bash -c '
+              cd "$1" || exit 0
+              git add -A
+              git diff --cached --quiet || git commit -qm "autosave do workflow"
+              git push -q origin HEAD:refs/heads/autosave || true
+            ' _ "$d"
+          done
