@@ -18,14 +18,14 @@ jobs:
       TS_HOSTNAME: ubuntu-dev
 
     steps:
-      - name: Instalar XFCE, XRDP e dependências
+      - name: Instalar Ubuntu Desktop (GNOME), XRDP e dependências
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            xfce4 xfce4-session xfce4-panel xfdesktop4 xfwm4 \
-            xfconf xfce4-terminal thunar dbus-daemon dbus-x11 xrdp xorgxrdp \
+            ubuntu-desktop-minimal gnome-session gnome-shell gnome-terminal \
+            dbus-daemon dbus-x11 xrdp xorgxrdp \
             mesa-utils mesa-vulkan-drivers \
             fonts-jetbrains-mono fonts-noto \
             firefox git build-essential curl wget gpg locales language-pack-pt
@@ -33,8 +33,8 @@ jobs:
           sudo locale-gen pt_BR.UTF-8
           sudo update-locale LANG=pt_BR.UTF-8
 
-          # Remove bloqueadores de tela que atrapalham sessões RDP.
-          sudo apt-get purge -y xfce4-screensaver light-locker || true
+          # O XRDP usa uma sessão Xorg própria; o GDM não controla o login remoto.
+          sudo systemctl disable gdm3 || true
 
       - name: Instalar VS Code
         shell: bash
@@ -50,7 +50,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y code
 
-      - name: Criar usuário e configurar sessão XFCE
+      - name: Criar usuário e configurar sessão Ubuntu GNOME
         shell: bash
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
@@ -75,41 +75,28 @@ jobs:
           sudo visudo -cf "/etc/sudoers.d/$RDP_USER"
 
           H="/home/$RDP_USER"
-          sudo install -d -o "$RDP_USER" -g "$RDP_USER" \
-            "$H/.config/xfce4/xfconf/xfce-perchannel-xml" \
-            "$H/.cache/sessions"
+          sudo install -d -o "$RDP_USER" -g "$RDP_USER" "$H/.cache"
 
-          # Cria uma sessão D-Bus privada para cada login RDP.
-          # Sem isso, o XFCE pode cair no diálogo de sessão de segurança/failsafe.
+          # Desktop padrão do Ubuntu: GNOME no modo Ubuntu, sobre Xorg do XRDP.
           sudo tee "$H/.xsession" >/dev/null <<'EOF'
           #!/bin/sh
           export LANG=pt_BR.UTF-8
           export LANGUAGE=pt_BR:pt
-          export XDG_CURRENT_DESKTOP=XFCE
-          export XDG_SESSION_DESKTOP=xfce
-          export DESKTOP_SESSION=xfce
+          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+          export XDG_SESSION_DESKTOP=ubuntu
+          export DESKTOP_SESSION=ubuntu
+          export XDG_SESSION_TYPE=x11
+          export GNOME_SHELL_SESSION_MODE=ubuntu
+          export GDK_BACKEND=x11
 
           unset SESSION_MANAGER
-          exec dbus-run-session -- startxfce4
+          unset DBUS_SESSION_BUS_ADDRESS
+          exec dbus-run-session -- gnome-session --session=ubuntu
           EOF
 
           sudo chmod 755 "$H/.xsession"
           sudo chown "$RDP_USER:$RDP_USER" "$H/.xsession"
-
-          # Evita restaurar uma sessão XFCE antiga/corrompida.
-          sudo find "$H/.cache/sessions" -maxdepth 1 -type f -delete
-
-          # Desativa o compositor para reduzir tela preta e consumo de CPU.
-          sudo tee "$H/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml" >/dev/null <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <channel name="xfwm4" version="1.0">
-            <property name="general" type="empty">
-              <property name="use_compositing" type="bool" value="false"/>
-            </property>
-          </channel>
-          EOF
-
-          sudo chown -R "$RDP_USER:$RDP_USER" "$H/.config" "$H/.cache"
+          sudo find "$H/.cache" -maxdepth 1 -type f -delete
 
           # Evita prompts do serviço de gerenciamento de cores na sessão remota.
           sudo tee /etc/polkit-1/rules.d/45-allow-colord.rules >/dev/null <<'EOF'
@@ -166,11 +153,11 @@ jobs:
         shell: bash
         run: |
           set +e
-          echo "===== COMPONENTES XFCE ====="
-          command -v startxfce4
+          echo "===== COMPONENTES UBUNTU GNOME ====="
+          command -v gnome-session
+          command -v gnome-shell
           command -v dbus-run-session
-          command -v xfce4-session
-          command -v xfce4-panel
+          test -f /usr/share/gnome-session/sessions/ubuntu.session && echo "Sessão Ubuntu GNOME encontrada."
           command -v Xorg
           command -v xrdp
 
@@ -220,7 +207,7 @@ jobs:
             sleep 60
           done
 
-      - name: Diagnóstico XRDP e XFCE
+      - name: Diagnóstico XRDP e GNOME
         if: always()
         shell: bash
         run: |
@@ -245,7 +232,7 @@ jobs:
             -exec sh -c 'echo "===== $1 ====="; tail -n 100 "$1"' _ {} \;
 
           echo "===== PROCESSOS GRÁFICOS ====="
-          pgrep -a -f 'xfce|Xorg|xrdp' || true
+          pgrep -a -f 'gnome|Xorg|xrdp' || true
 
       # O disco do runner é temporário. Salva alterações em uma branch autosave.
       - name: Salvar projetos no GitHub antes de encerrar
