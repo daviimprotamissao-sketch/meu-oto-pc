@@ -18,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            xfce4 xfce4-terminal thunar dbus-x11 xrdp xorgxrdp \
+            xfce4 xfce4-session xfconf xfce4-terminal thunar dbus-x11 xrdp xorgxrdp \
             mesa-utils mesa-vulkan-drivers fonts-jetbrains-mono fonts-noto \
             firefox git build-essential curl wget gpg locales language-pack-pt
           sudo locale-gen pt_BR.UTF-8
@@ -41,7 +41,8 @@ jobs:
 
           H=/home/$RDP_USER
           # Sessão XFCE em português
-          printf 'export LANG=pt_BR.UTF-8\nexport LANGUAGE=pt_BR:pt\nexec startxfce4\n' | sudo tee $H/.xsession >/dev/null
+          printf 'export LANG=pt_BR.UTF-8\nexport LANGUAGE=pt_BR:pt\nexport XDG_CONFIG_DIRS=/etc/xdg\nexport XDG_CURRENT_DESKTOP=XFCE\nunset DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR\nexec dbus-launch --exit-with-session startxfce4\n' | sudo tee $H/.xsession >/dev/null
+          sudo chmod +x $H/.xsession
           # Sem compositor: bem mais fluido sem GPU
           sudo mkdir -p $H/.config/xfce4/xfconf/xfce-perchannel-xml
           sudo tee $H/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml >/dev/null <<'XML'
@@ -83,6 +84,8 @@ jobs:
 
       - name: Verificar GPU
         run: |
+          dpkg -L xfconf | grep -m1 xfconfd || echo "AVISO: xfconfd não encontrado"
+          command -v xfce4-session || echo "AVISO: xfce4-session não encontrado"
           nvidia-smi || echo "Sem GPU NVIDIA neste runner (renderização por CPU/llvmpipe)."
           glxinfo -B 2>/dev/null | grep -E "renderer|OpenGL version" || true
 
