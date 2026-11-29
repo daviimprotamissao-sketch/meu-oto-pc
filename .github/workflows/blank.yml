@@ -69,6 +69,7 @@ jobs:
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
+          cd /
           df -h / /mnt
           sudo mkdir -p /mnt/projetos
           sudo chown "$RDP_USER:$RDP_USER" /mnt/projetos
@@ -106,6 +107,7 @@ jobs:
       - name: Salvar projetos no GitHub antes de encerrar
         if: always()
         run: |
+          cd /
           for d in /mnt/projetos/*/; do
             [ -d "$d/.git" ] || continue
             sudo -H -u "$RDP_USER" bash -c '
