@@ -1,0 +1,187 @@
+name: Ubuntu 26.10 Desktop otimizado (GNOME + RDP + Tailscale)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ubuntu-desktop.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 345
+    env:
+      RDP_USER: ${{ secrets.RDP_USER }}
+      TS_HOSTNAME: ubuntu-2610-gnome
+
+    steps:
+      - name: Validar configurações
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTH_KEY }}
+        run: |
+          set -euo pipefail
+          [[ -n "${RDP_USER:-}" ]] || { echo "::error::Falta o secret RDP_USER"; exit 1; }
+          [[ -n "${RDP_PASSWORD:-}" ]] || { echo "::error::Falta o secret RDP_PASSWORD"; exit 1; }
+          [[ -n "${TS_AUTHKEY:-}" ]] || { echo "::error::Falta o secret TS_AUTH_KEY"; exit 1; }
+          docker version
+
+      - name: Construir ambiente Ubuntu 26.10 + GNOME
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/ubuntu-desktop"
+          cat > "$RUNNER_TEMP/ubuntu-desktop/Dockerfile" <<'DOCKER'
+          FROM ubuntu:26.10
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              ubuntu-desktop-minimal ubuntu-session gnome-session gnome-shell \
+              gnome-terminal nautilus gnome-control-center yaru-theme-gtk \
+              xrdp xorgxrdp dbus-x11 dbus-daemon systemd systemd-sysv \
+              sudo locales language-pack-pt fonts-ubuntu fonts-noto \
+              mesa-utils libgl1-mesa-dri mesa-vulkan-drivers mesa-va-drivers \
+              vainfo vulkan-tools policykit-1 git curl wget ca-certificates \
+              && locale-gen pt_BR.UTF-8 \
+              && update-locale LANG=pt_BR.UTF-8 \
+              && apt-get clean \
+              && rm -rf /var/lib/apt/lists/*
+          RUN systemctl enable xrdp xrdp-sesman
+          EXPOSE 3389
+          STOPSIGNAL SIGRTMIN+3
+          CMD ["/sbin/init"]
+          DOCKER
+          docker build --pull -t ubuntu-2610-gnome:latest "$RUNNER_TEMP/ubuntu-desktop"
+
+      - name: Iniciar Ubuntu e configurar usuário RDP
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          set -euxo pipefail
+          GPU_ARGS=()
+          if [[ -d /dev/dri ]]; then
+            echo "Dispositivo gráfico encontrado; habilitando acesso ao DRM."
+            GPU_ARGS+=(--device /dev/dri)
+          else
+            echo "Runner sem /dev/dri: será usado Mesa llvmpipe (renderização 3D por CPU)."
+          fi
+
+          docker run -d --name ubuntu-desktop \
+            --privileged --network host --cgroupns=host \
+            -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            --tmpfs /run --tmpfs /run/lock \
+            "${GPU_ARGS[@]}" \
+            ubuntu-2610-gnome:latest
+
+          for i in $(seq 1 60); do
+            docker exec ubuntu-desktop systemctl is-system-running --wait >/dev/null 2>&1 && break || true
+            sleep 3
+          done
+
+          docker exec -e RDP_USER="$RDP_USER" -e RDP_PASSWORD="$RDP_PASSWORD" ubuntu-desktop bash -lc '
+            set -e
+            id "$RDP_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo "$RDP_USER"
+            usermod -aG sudo "$RDP_USER"
+            echo "$RDP_USER:$RDP_PASSWORD" | chpasswd
+            printf "%s ALL=(ALL) NOPASSWD:ALL\\n" "$RDP_USER" > "/etc/sudoers.d/$RDP_USER"
+            chmod 440 "/etc/sudoers.d/$RDP_USER"
+            visudo -cf "/etc/sudoers.d/$RDP_USER"
+            H="/home/$RDP_USER"
+            install -d -o "$RDP_USER" -g "$RDP_USER" "$H/.config" "$H/.cache"
+            cat > "$H/.xsession" <<EOF
+          #!/bin/sh
+          export LANG=pt_BR.UTF-8
+          export LANGUAGE=pt_BR:pt
+          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+          export XDG_SESSION_DESKTOP=ubuntu
+          export DESKTOP_SESSION=ubuntu
+          export XDG_SESSION_TYPE=x11
+          export GNOME_SHELL_SESSION_MODE=ubuntu
+          export GDK_BACKEND=x11
+          export LIBGL_ALWAYS_SOFTWARE=0
+          export MUTTER_DEBUG_DISABLE_HW_CURSORS=1
+          unset SESSION_MANAGER
+          unset DBUS_SESSION_BUS_ADDRESS
+          exec dbus-run-session -- gnome-session --session=ubuntu
+          EOF
+            chmod 755 "$H/.xsession"
+            chown "$RDP_USER:$RDP_USER" "$H/.xsession"
+            adduser xrdp ssl-cert
+            systemctl restart xrdp-sesman
+            systemctl restart xrdp
+            systemctl --no-pager --full status xrdp xrdp-sesman
+          '
+
+      - name: Ajustar XRDP para menor latência
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec ubuntu-desktop bash -lc '
+            sed -i "s/^max_bpp=.*/max_bpp=24/" /etc/xrdp/xrdp.ini
+            sed -i "s/^use_fastpath=.*/use_fastpath=both/" /etc/xrdp/xrdp.ini
+            sed -i "s/^tcp_nodelay=.*/tcp_nodelay=true/" /etc/xrdp/xrdp.ini
+            sed -i "s/^bitmap_compression=.*/bitmap_compression=true/" /etc/xrdp/xrdp.ini
+            systemctl restart xrdp
+          '
+
+      - name: Conectar Tailscale e exibir endereço RDP
+        shell: bash
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTH_KEY }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="$TS_HOSTNAME" --accept-dns=false --timeout=60s
+          echo "=============================================="
+          echo "Ubuntu 26.10 GNOME - RDP"
+          echo "PC no Windows App: $(tailscale ip -4)"
+          echo "Porta: 3389"
+          echo "Usuário: secret RDP_USER"
+          echo "Senha: secret RDP_PASSWORD"
+          echo "=============================================="
+          docker exec ubuntu-desktop bash -lc 'glxinfo -B || true; vulkaninfo --summary || true'
+
+      - name: Manter desktop ativo e registrar diagnóstico (5h30)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ubuntu-diagnostics"
+          END=$(( $(date +%s) + 5*3600 + 30*60 ))
+          while [[ "$(date +%s)" -lt "$END" ]]; do
+            {
+              echo "===== $(date -Is) ====="
+              docker exec ubuntu-desktop systemctl is-active xrdp xrdp-sesman || true
+              docker exec ubuntu-desktop pgrep -a -f 'gnome|Xorg|xrdp' || true
+              docker exec ubuntu-desktop journalctl -u xrdp -n 30 --no-pager || true
+              docker exec ubuntu-desktop journalctl -u xrdp-sesman -n 30 --no-pager || true
+              docker exec ubuntu-desktop bash -lc 'tail -n 60 "/home/$RDP_USER/.xsession-errors" 2>/dev/null || true' || true
+            } >> "$RUNNER_TEMP/ubuntu-diagnostics/session.log" 2>&1
+            sleep 120
+          done
+
+      - name: Diagnóstico final e limpeza
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          docker exec ubuntu-desktop systemctl --no-pager --full status xrdp xrdp-sesman
+          docker exec ubuntu-desktop journalctl -u xrdp -n 200 --no-pager
+          docker exec ubuntu-desktop journalctl -u xrdp-sesman -n 200 --no-pager
+          docker exec ubuntu-desktop bash -lc 'glxinfo -B; vulkaninfo --summary' 
+          mkdir -p "$RUNNER_TEMP/ubuntu-diagnostics"
+          docker logs ubuntu-desktop > "$RUNNER_TEMP/ubuntu-diagnostics/container.log" 2>&1
+          docker rm -f ubuntu-desktop || true
+
+      - name: Publicar diagnósticos
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-2610-gnome-diagnostics
+          path: ${{ runner.temp }}/ubuntu-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
