@@ -1,0 +1,189 @@
+name: Ubuntu 26.10 Desktop (GNOME + Tailscale + RDP)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/ubuntu-2610-desktop.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 345
+    env:
+      RDP_USER: ${{ secrets.RDP_USER }}
+      TS_HOSTNAME: ubuntu-2610-desktop
+
+    steps:
+      - name: Atualizar runner para Ubuntu 26.10 (versão não-LTS)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          echo "Sistema inicial:"
+          cat /etc/os-release
+          sudo apt-get update
+          sudo apt-get install -y update-manager-core ubuntu-release-upgrader-core
+          sudo sed -i 's/^Prompt=.*/Prompt=normal/' /etc/update-manager/release-upgrades
+          sudo DEBIAN_FRONTEND=noninteractive do-release-upgrade -f DistUpgradeViewNonInteractive
+          echo "Sistema após atualização:"
+          cat /etc/os-release
+          grep -q '26.10' /etc/os-release
+
+      - name: Instalar Ubuntu Desktop padrão, XRDP e ferramentas
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y             ubuntu-desktop-minimal gnome-session gnome-shell gnome-terminal             xrdp xorgxrdp dbus-x11 dbus-daemon             mesa-utils mesa-utils-extra fonts-noto fonts-jetbrains-mono             firefox git build-essential curl wget gpg locales language-pack-pt             policykit-1
+
+          sudo locale-gen pt_BR.UTF-8
+          sudo update-locale LANG=pt_BR.UTF-8
+          sudo systemctl disable --now gdm3 || true
+
+      - name: Instalar VS Code
+        shell: bash
+        run: |
+          set -euxo pipefail
+          wget -qO- https://packages.microsoft.com/keys/microsoft.asc             | gpg --dearmor             | sudo tee /usr/share/keyrings/ms.gpg >/dev/null
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ms.gpg] https://packages.microsoft.com/repos/code stable main"             | sudo tee /etc/apt/sources.list.d/vscode.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y code
+
+      - name: Criar usuário e configurar GNOME padrão para XRDP
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          set -euxo pipefail
+          if [[ -z "${RDP_USER:-}" || -z "${RDP_PASSWORD:-}" ]]; then
+            echo "::error::Configure os secrets RDP_USER e RDP_PASSWORD."
+            exit 1
+          fi
+
+          if ! id "$RDP_USER" >/dev/null 2>&1; then
+            sudo useradd -m -s /bin/bash -G sudo "$RDP_USER"
+          else
+            sudo usermod -aG sudo "$RDP_USER"
+          fi
+          echo "$RDP_USER:$RDP_PASSWORD" | sudo chpasswd
+          echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee "/etc/sudoers.d/$RDP_USER" >/dev/null
+          sudo chmod 440 "/etc/sudoers.d/$RDP_USER"
+          sudo visudo -cf "/etc/sudoers.d/$RDP_USER"
+
+          H="/home/$RDP_USER"
+          sudo install -d -o "$RDP_USER" -g "$RDP_USER" "$H/.config" "$H/.cache"
+          sudo tee "$H/.xsession" >/dev/null <<'EOF'
+          #!/bin/sh
+          export LANG=pt_BR.UTF-8
+          export LANGUAGE=pt_BR:pt
+          export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+          export XDG_SESSION_DESKTOP=ubuntu
+          export DESKTOP_SESSION=ubuntu
+          export XDG_SESSION_TYPE=x11
+          export GNOME_SHELL_SESSION_MODE=ubuntu
+          export GDK_BACKEND=x11
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export GSK_RENDERER=gl
+          export MUTTER_DEBUG_DISABLE_HW_CURSORS=1
+          unset SESSION_MANAGER
+          unset DBUS_SESSION_BUS_ADDRESS
+          exec dbus-run-session -- gnome-session --session=ubuntu
+          EOF
+          sudo chmod 755 "$H/.xsession"
+          sudo chown "$RDP_USER:$RDP_USER" "$H/.xsession"
+          sudo adduser xrdp ssl-cert
+          sudo systemctl enable xrdp xrdp-sesman
+          sudo systemctl restart xrdp-sesman
+          sudo systemctl restart xrdp
+          sudo systemctl --no-pager --full status xrdp
+
+      - name: Preparar pasta de projetos e Git
+        shell: bash
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/projetos
+          sudo chown "$RDP_USER:$RDP_USER" /mnt/projetos
+          sudo -u "$RDP_USER" ln -sfn /mnt/projetos "/home/$RDP_USER/projetos"
+          if [[ -n "${GH_PAT:-}" ]]; then
+            printf 'https://x-access-token:%s@github.com\n' "$GH_PAT" | sudo -u "$RDP_USER" tee "/home/$RDP_USER/.git-credentials" >/dev/null
+            sudo chmod 600 "/home/$RDP_USER/.git-credentials"
+            sudo -H -u "$RDP_USER" git config --global credential.helper store
+          fi
+          sudo -H -u "$RDP_USER" git config --global user.name "$GITHUB_ACTOR"
+          sudo -H -u "$RDP_USER" git config --global user.email "$GITHUB_ACTOR@users.noreply.github.com"
+
+      - name: Verificar versão e iniciar diagnóstico contínuo
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat /etc/os-release
+          gnome-session --version || true
+          Xorg -version || true
+          sudo mkdir -p /tmp/rdp-diagnostics
+          (
+            while true; do
+              {
+                echo "===== $(date -Is) ====="
+                sudo systemctl is-active xrdp xrdp-sesman || true
+                pgrep -a -f 'gnome|Xorg|xrdp' || true
+                sudo journalctl -u xrdp -n 25 --no-pager
+                sudo journalctl -u xrdp-sesman -n 25 --no-pager
+                sudo find "/home/$RDP_USER" -type f \( -name '.xsession-errors' -o -name '*.log' \) -exec sh -c 'echo "### $1"; tail -n 40 "$1"' _ {} \;
+              } >> /tmp/rdp-diagnostics/session.log 2>&1
+              sleep 120
+            done
+          ) &
+          echo $! | sudo tee /tmp/rdp-diagnostics/monitor.pid >/dev/null
+
+      - name: Conectar ao Tailscale
+        shell: bash
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTH_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TS_AUTHKEY:-}" ]]; then
+            echo "::error::Configure o secret TS_AUTH_KEY."
+            exit 1
+          fi
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="$TS_HOSTNAME" --accept-dns=false --timeout=60s
+          echo "=============================================="
+          echo "Ubuntu 26.10 Desktop - GNOME"
+          echo "Windows App > Adicionar PC > $(tailscale ip -4)"
+          echo "Usuário: secret RDP_USER"
+          echo "Senha: secret RDP_PASSWORD"
+          echo "=============================================="
+
+      - name: Manter desktop ativo por 5h30
+        shell: bash
+        run: |
+          END=$(( $(date +%s) + 5*3600 + 30*60 ))
+          while [[ "$(date +%s)" -lt "$END" ]]; do sleep 30; done
+
+      - name: Coletar diagnóstico final
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          sudo systemctl --no-pager --full status xrdp xrdp-sesman
+          sudo journalctl -u xrdp -n 200 --no-pager
+          sudo journalctl -u xrdp-sesman -n 200 --no-pager
+          sudo journalctl -b -p warning --no-pager | tail -n 250
+          sudo find /home/"$RDP_USER" -type f \( -name '.xsession-errors' -o -name '*.log' \) -exec sh -c 'echo "### $1"; tail -n 120 "$1"' _ {} \;
+          sudo pkill -f 'sleep 120' || true
+
+      - name: Salvar diagnóstico como artefato
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-2610-rdp-diagnostics
+          path: /tmp/rdp-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
