@@ -20,7 +20,7 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             xfce4 xfce4-session xfce4-panel xfdesktop4 xfwm4 \
-            xfconf xfce4-terminal thunar dbus-x11 xrdp xorgxrdp \
+            xfconf xfce4-terminal thunar dbus-daemon dbus-x11 xrdp xorgxrdp \
             mesa-utils mesa-vulkan-drivers \
             fonts-jetbrains-mono fonts-noto \
             firefox git build-essential curl wget gpg locales language-pack-pt
@@ -74,21 +74,18 @@ jobs:
             "$H/.config/xfce4/xfconf/xfce-perchannel-xml" \
             "$H/.cache/sessions"
 
-          # Inicia o XFCE pelo mecanismo de sessão padrão do XRDP.
-          # Não cria um segundo D-Bus nem altera o startwm.sh do sistema.
+          # Cria uma sessão D-Bus privada para cada login RDP.
+          # Sem isso, o XFCE pode cair no diálogo de sessão de segurança/failsafe.
           sudo tee "$H/.xsession" >/dev/null <<'EOF'
           #!/bin/sh
           export LANG=pt_BR.UTF-8
           export LANGUAGE=pt_BR:pt
-          export LC_ALL=pt_BR.UTF-8
           export XDG_CURRENT_DESKTOP=XFCE
           export XDG_SESSION_DESKTOP=xfce
           export DESKTOP_SESSION=xfce
 
           unset SESSION_MANAGER
-          unset DBUS_SESSION_BUS_ADDRESS
-
-          exec startxfce4
+          exec dbus-run-session -- startxfce4
           EOF
 
           sudo chmod 755 "$H/.xsession"
@@ -166,6 +163,7 @@ jobs:
           set +e
           echo "===== COMPONENTES XFCE ====="
           command -v startxfce4
+          command -v dbus-run-session
           command -v xfce4-session
           command -v xfce4-panel
           command -v Xorg
